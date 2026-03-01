@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Requirements: gh (GitHub CLI), jq, git
+# Usage:
+#   ./pr-review-md.sh            # auto-detect PR for current branch
+#   ./pr-review-md.sh 123        # explicit PR number
+#
+# Output:
+#   ./PR-<number>-review.md
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || { echo "Missing dependency: $1" >&2; exit 1; }
+}
+require gh
+require jq
+require git
+
+# Resolve repo (owner/name)
+REPO_NWO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
+if [[ -z "${REPO_NWO}" ]]; then
+  echo "Could not resolve repo via 'gh repo view'. Are you in a GitHub repo?" >&2
+  exit 1
+fi
+OWNER="${REPO_NWO%%/*}"
+REPO="${REPO_NWO##*/}"
+
+# Resolve PR number
+PR_NUMBER="${1:-}"
+if [[ -z "${PR_NUMBER}" ]]; then
+  # Try to detect PR from current branch
+  PR_NUMBER="$(gh pr view --json number -q .number 2>/dev/null || true)"
+fi
+if [[ -z "${PR_NUMBER}" ]]; then
+  echo "No PR detected for this branch. Provide a PR number: ./pr-review-md.sh <number>" >&2
+  exit 1
+fi
+
+OUTFILE="PR-${PR_NUMBER}-review.md"
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "${TMPDIR}"' EXIT
+
+echo "Generating ${OUTFILE} for ${OWNER}/${REPO}#${PR_NUMBER} ..."
+
+########################################
+# Fetch PR metadata
+########################################
+gh api "repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}" \
+  -q '.' > "${TMPDIR}/pr.json"
+
+TITLE="$(jq -r '.title' "${TMPDIR}/pr.json")"
+HTML_URL="$(jq -r '.html_url' "${TMPDIR}/pr.json")"
+STATE="$(jq -r '.state' "${TMPDIR}/pr.json")"
+AUTHOR="$(jq -r '.user.login' "${TMPDIR}/pr.json")"
+BASE_BRANCH="$(jq -r '.base.ref' "${TMPDIR}/pr.json")"
+HEAD_BRANCH="$(jq -r '.head.ref' "${TMPDIR}/pr.json")"
+CREATED_AT="$(jq -r '.created_at' "${TMPDIR}/pr.json")"
+MERGEABLE="$(jq -r '.mergeable // "unknown"' "${TMPDIR}/pr.json")"
+
+########################################
+# Fetch comments & reviews
+########################################
+# Issue comments (conversation)
+gh api --paginate "repos/${OWNER}/${REPO}/issues/${PR_NUMBER}/comments" \
+  -q '.' > "${TMPDIR}/issue-comments.json" || echo "[]" > "${TMPDIR}/issue-comments.json"
+
+# Inline review comments - use GraphQL to get unresolved review threads
+gh api graphql -f query='
+  query($owner: String!, $repo: String!, $pr: Int!) {
+    repository(owner: $owner, name: $repo) {
+      pullRequest(number: $pr) {
+        reviewThreads(first: 100) {
+          nodes {
+            isResolved
+            comments(first: 50) {
+              nodes {
+                author { login }
+                body
+                path
+                line
+                startLine
+                createdAt
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+' -f owner="${OWNER}" -f repo="${REPO}" -F pr="${PR_NUMBER}" | \
+jq '[.data.repository.pullRequest.reviewThreads.nodes[] |
+     select(.isResolved == false) |
+     .comments.nodes[] |
+     select(.line != null or .startLine != null) |
+     {
+       user: {login: .author.login},
+       body: .body,
+       path: .path,
+       line: .line,
+       start_line: .startLine,
+       created_at: .createdAt
+     }
+   ]' > "${TMPDIR}/review-comments.json" || echo "[]" > "${TMPDIR}/review-comments.json"
+
+# Reviews (approve/request-changes/comment w/ optional body)
+gh api --paginate "repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}/reviews" \
+  -q '.' > "${TMPDIR}/reviews.json" || echo "[]" > "${TMPDIR}/reviews.json"
+
+ISSUE_COUNT="$(jq 'length' "${TMPDIR}/issue-comments.json")"
+REVIEW_COMMENT_COUNT="$(jq 'length' "${TMPDIR}/review-comments.json")"
+REVIEW_COUNT="$(jq 'length' "${TMPDIR}/reviews.json")"
+
+########################################
+# Get diff (prefer GitHub PR diff; fallback to git diff)
+########################################
+if gh pr diff "${PR_NUMBER}" > "${TMPDIR}/diff.patch" 2>/dev/null; then
+  :
+else
+  echo "gh pr diff failed; falling back to git diff ${BASE_BRANCH}...${HEAD_BRANCH}" >&2
+  # Ensure we have base branch locally
+  git fetch origin "${BASE_BRANCH}:${BASE_BRANCH}" >/dev/null 2>&1 || true
+  git fetch origin "${HEAD_BRANCH}:${HEAD_BRANCH}" >/dev/null 2>&1 || true
+  git diff --no-color "${BASE_BRANCH}...${HEAD_BRANCH}" > "${TMPDIR}/diff.patch" || true
+fi
+
+########################################
+# Render Markdown
+########################################
+{
+  echo "# PR #${PR_NUMBER}: ${TITLE}"
+  echo
+  echo "${HTML_URL} • @${AUTHOR} • ${STATE} • ${HEAD_BRANCH} → ${BASE_BRANCH}"
+  echo
+  echo "**Counts:** ${REVIEW_COUNT} reviews • ${REVIEW_COMMENT_COUNT} inline • ${ISSUE_COUNT} comments"
+  echo
+  ######################################
+  # Inline Review Comments grouped by file
+  ######################################
+  echo "## Inline Comments"
+  if [[ "${REVIEW_COMMENT_COUNT}" -gt 0 ]]; then
+    jq -r '
+      group_by(.path) |
+      sort_by(.[0].path) |
+      .[] as $group |
+      "### " + ($group[0].path // "unknown") + "\n\n" +
+      (
+        $group
+        | sort_by(.created_at)
+        | map(
+            "**@" + .user.login + "** " +
+            (if .line then "line " + (.line|tostring) else "" end) +
+            (if .start_line and .end_line and (.start_line != .end_line) then "lines " + (.start_line|tostring) + "-" + (.end_line|tostring) else "" end) +
+            "\n> " + (.body | gsub("\r";"") | gsub("\n";"\n> ")) + "\n"
+          )
+        | join("\n")
+      ) + "\n"
+    ' "${TMPDIR}/review-comments.json"
+  else
+    echo "_No inline comments._"
+  fi
+} > "${OUTFILE}"
+
+echo "Wrote ${OUTFILE}"

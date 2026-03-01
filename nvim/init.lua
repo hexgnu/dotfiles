@@ -165,43 +165,44 @@ lspconfig.cypher_ls.setup({
   settings = {}
 })
 
--- -- Function to determine the Ruff command based on environment
--- local function get_ruff_cmd()
---   local config_path = vim.fn.expand("~/.config/nvim/ruff.toml")
---   local base_args = {
---     "server",
---     "--preview", -- Enable preview features
---     "--config", config_path, -- Force use of our config (overrides project config)
---   }
---   
---   local git_root = get_git_root()
---   if git_root then
---     local uv_bin = git_root .. "/.venv/bin/uv"
---     if vim.uv.fs_stat(uv_bin) then
---       -- Use uv run to execute ruff within the virtual environment
---       local cmd = { uv_bin, "run", "ruff" }
---       vim.list_extend(cmd, base_args)
---       return cmd
---     end
---     
---     -- Check if ruff exists in the venv
---     local venv_ruff = git_root .. "/.venv/bin/ruff"
---     if vim.uv.fs_stat(venv_ruff) then
---       local cmd = { venv_ruff }
---       vim.list_extend(cmd, base_args)
---       return cmd
---     end
---   end
---   
---   -- Fallback to system ruff
---   local cmd = { "ruff" }
---   vim.list_extend(cmd, base_args)
---   return cmd
--- end
+-- Function to determine the Ruff command based on environment
+local function get_ruff_cmd()
+  local config_path = vim.fn.expand("~/.config/nvim/ruff.toml")
+  local base_args = {
+    "server",
+    "--preview", -- Enable preview features
+    "--config", config_path, -- Force use of our config (overrides project config)
+  }
+
+  local git_root = get_git_root()
+  if git_root then
+    -- Check if ruff exists in the venv directly
+    local venv_ruff = git_root .. "/.venv/bin/ruff"
+    if vim.uv.fs_stat(venv_ruff) then
+      local cmd = { venv_ruff }
+      vim.list_extend(cmd, base_args)
+      return cmd
+    end
+
+    -- Check if uv is available on system (pyenv/PATH)
+    local system_uv = vim.fn.exepath("uv")
+    if system_uv ~= "" then
+      -- Use uv run to execute ruff within the virtual environment
+      local cmd = { system_uv, "run", "ruff" }
+      vim.list_extend(cmd, base_args)
+      return cmd
+    end
+  end
+
+  -- Fallback to system ruff
+  local cmd = { "ruff" }
+  vim.list_extend(cmd, base_args)
+  return cmd
+end
 
 -- Ruff for Python linting and formatting (using built-in LSP)
 lspconfig.ruff.setup({
-  -- cmd = get_ruff_cmd(),
+  cmd = get_ruff_cmd(),
   settings = {
     -- Use global config file that overrides project settings  
     configuration = vim.fn.expand("~/.config/nvim/ruff.toml"),

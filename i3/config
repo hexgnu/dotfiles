@@ -17,6 +17,8 @@ exec --no-startup-id sh -c 'export XDG_CURRENT_DESKTOP=i3; systemctl --user stop
 
 exec --no-startup-id xfsettingsd --replace
 exec --no-startup-id xrdb -merge ~/.Xresources
+exec --no-startup-id sh -c 'sleep 1 && xset r rate 300 50'
+exec --no-startup-id xinput set-prop "USB Optical Mouse" "libinput Accel Speed" -0.6
 
 # exec --no-startup-id sh -c "gsettings set org.gnome.settings-daemon.plugins.xsettings overrides \"{'Xft/DPI': <196608>}\" && /usr/libexec/gsd-xsettings"
 
@@ -68,6 +70,10 @@ bindsym $mod+Tab exec --no-startup-id rofi -show window -config ~/.config/rofi/c
 bindsym $mod+Shift+s exec --no-startup-id rofi -show ssh -config ~/.config/rofi/config.rasi
 
 bindsym $mod+a exec --no-startup-id todoist-quick-capture
+
+# OBS camera toggle
+bindsym $mod+o exec --no-startup-id sh -c 'cd ~/git/personal/dotfiles/obs && uv run obs.py on'
+bindsym $mod+Shift+o exec --no-startup-id sh -c 'cd ~/git/personal/dotfiles/obs && uv run obs.py off'
 
 # change focus
 bindsym $mod+j focus left

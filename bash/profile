@@ -14,11 +14,12 @@ export LANG=en_US.UTF-8
 source "$HOME/.bashrc"
 
 # [ "$(tty)" = "/dev/tty1" ] && ! pgrep -x i3 >/dev/null && exec startx
-source "$HOME/.cargo/env"
+[ -f "$HOME/.cargo/env" ] && source "$HOME/.cargo/env"
 
-. "$HOME/.local/bin/env"
+[ -f "$HOME/.local/bin/env" ] && . "$HOME/.local/bin/env"
 # BEGIN ANSIBLE MANAGED BLOCK - PYENV
 # Pyenv configuration
 export PYENV_ROOT="$HOME/.pyenv"
 export PATH="$PYENV_ROOT/bin:$PATH"
 # END ANSIBLE MANAGED BLOCK - PYENV
+

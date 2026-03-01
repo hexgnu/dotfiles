@@ -12,9 +12,11 @@ curl https://raw.githubusercontent.com/git/git/master/contrib/completion/git-com
 
 git clone https://github.com/vivien/i3blocks-contrib ~/.config/i3blocks
 
+sudo cp bin/pr-review /usr/local/bin/pr-review
 cd ${dir}/bash
 gcc prompt_command.c
 sudo mv a.out /usr/local/bin/hexgnu_prompt
+
 cd -
 
 mkdir -p ~/.git/templates

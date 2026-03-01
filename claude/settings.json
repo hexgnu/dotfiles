@@ -1,0 +1,8 @@
+{
+  "model": "claude-sonnet-4-5",
+  "hooks": {},
+  "enabledPlugins": {
+    "pyright-lsp@claude-plugins-official": true
+  },
+  "skipDangerousModePermissionPrompt": true
+}

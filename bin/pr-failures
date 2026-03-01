@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Enable debug mode with: DEBUG=1 pr-failures
+DEBUG="${DEBUG:-0}"
+debug() {
+  if [[ "${DEBUG}" == "1" ]]; then
+    echo "DEBUG: $*" >&2
+  fi
+}
+
+# Requirements: gh (GitHub CLI), jq, git
+# Usage:
+#   ./pr-failures            # auto-detect PR for current branch
+#   ./pr-failures 123        # explicit PR number
+#   DEBUG=1 ./pr-failures    # enable debug output
+#
+# Output:
+#   ./PR-<number>-failures.md
+
+require() {
+  command -v "$1" >/dev/null 2>&1 || { echo "Missing dependency: $1" >&2; exit 1; }
+}
+require gh
+require jq
+require git
+
+# Resolve repo (owner/name)
+REPO_NWO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
+if [[ -z "${REPO_NWO}" ]]; then
+  echo "Could not resolve repo via 'gh repo view'. Are you in a GitHub repo?" >&2
+  exit 1
+fi
+OWNER="${REPO_NWO%%/*}"
+REPO="${REPO_NWO##*/}"
+
+# Resolve PR number
+PR_NUMBER="${1:-}"
+if [[ -z "${PR_NUMBER}" ]]; then
+  # Try to detect PR from current branch
+  PR_NUMBER="$(gh pr view --json number -q .number 2>/dev/null || true)"
+fi
+if [[ -z "${PR_NUMBER}" ]]; then
+  echo "No PR detected for this branch. Provide a PR number: ./pr-failures <number>" >&2
+  exit 1
+fi
+
+OUTFILE="PR-${PR_NUMBER}-failures.md"
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "${TMPDIR}"' EXIT
+
+echo "Generating ${OUTFILE} for ${OWNER}/${REPO}#${PR_NUMBER} ..."
+debug "Temp directory: ${TMPDIR}"
+debug "Run with DEBUG=1 to see more details"
+
+########################################
+# Fetch PR metadata
+########################################
+gh api "repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}" \
+  -q '.' > "${TMPDIR}/pr.json"
+
+TITLE="$(jq -r '.title' "${TMPDIR}/pr.json")"
+HTML_URL="$(jq -r '.html_url' "${TMPDIR}/pr.json")"
+HEAD_SHA="$(jq -r '.head.sha' "${TMPDIR}/pr.json")"
+HEAD_BRANCH="$(jq -r '.head.ref' "${TMPDIR}/pr.json")"
+BASE_BRANCH="$(jq -r '.base.ref' "${TMPDIR}/pr.json")"
+
+########################################
+# Fetch check runs for the head commit
+########################################
+debug "Fetching check runs for commit ${HEAD_SHA}"
+if ! gh api "repos/${OWNER}/${REPO}/commits/${HEAD_SHA}/check-runs" \
+  --paginate --jq '.check_runs[]' > "${TMPDIR}/all-checks.jsonl" 2>"${TMPDIR}/check-runs.err"; then
+  echo "ERROR: Failed to fetch check runs" >&2
+  cat "${TMPDIR}/check-runs.err" >&2
+  echo '[]' > "${TMPDIR}/all-checks.jsonl"
+fi
+
+debug "Check runs output:"
+if [[ "${DEBUG}" == "1" ]]; then
+  head -n 5 "${TMPDIR}/all-checks.jsonl" >&2 || true
+fi
+
+# Filter for failed/errored checks
+debug "Filtering for failed checks"
+if ! jq -s '[.[] | select(.conclusion == "failure" or .conclusion == "action_required" or .conclusion == "cancelled" or .conclusion == "timed_out")]' \
+  "${TMPDIR}/all-checks.jsonl" > "${TMPDIR}/failed-checks.json" 2>"${TMPDIR}/jq-filter.err"; then
+  echo "ERROR: Failed to filter check runs with jq" >&2
+  echo "Input file content:" >&2
+  head -n 20 "${TMPDIR}/all-checks.jsonl" >&2
+  echo "jq error:" >&2
+  cat "${TMPDIR}/jq-filter.err" >&2
+  echo '[]' > "${TMPDIR}/failed-checks.json"
+fi
+
+FAILED_COUNT="$(jq 'length' "${TMPDIR}/failed-checks.json")"
+debug "Found ${FAILED_COUNT} failed check runs"
+
+########################################
+# Fetch status checks (legacy)
+########################################
+debug "Fetching status checks for commit ${HEAD_SHA}"
+if ! gh api "repos/${OWNER}/${REPO}/commits/${HEAD_SHA}/status" \
+  -q '.' > "${TMPDIR}/status.json" 2>"${TMPDIR}/status.err"; then
+  debug "Failed to fetch status checks (might not exist)"
+  cat "${TMPDIR}/status.err" >&2 || true
+  echo '{"statuses":[]}' > "${TMPDIR}/status.json"
+fi
+
+debug "Filtering failed status checks"
+if ! jq '[.statuses[] | select(.state == "error" or .state == "failure")]' \
+  "${TMPDIR}/status.json" > "${TMPDIR}/failed-status.json" 2>"${TMPDIR}/status-filter.err"; then
+  echo "ERROR: Failed to filter status checks" >&2
+  cat "${TMPDIR}/status-filter.err" >&2
+  echo '[]' > "${TMPDIR}/failed-status.json"
+fi
+
+FAILED_STATUS_COUNT="$(jq 'length' "${TMPDIR}/failed-status.json")"
+debug "Found ${FAILED_STATUS_COUNT} failed status checks"
+
+########################################
+# Render Markdown
+########################################
+{
+  echo "# PR #${PR_NUMBER}: ${TITLE}"
+  echo
+  echo "${HTML_URL}"
+  echo "**Branch:** ${HEAD_BRANCH} → ${BASE_BRANCH}"
+  echo "**Commit:** ${HEAD_SHA:0:7}"
+  echo
+  echo "**Failed Checks:** ${FAILED_COUNT} check runs, ${FAILED_STATUS_COUNT} status checks"
+  echo
+  echo "---"
+  echo
+
+  ######################################
+  # Failed Check Runs (GitHub Actions)
+  ######################################
+  if [[ "${FAILED_COUNT}" -gt 0 ]]; then
+    echo "## Failed Check Runs"
+    echo
+
+    jq -c '.[]' "${TMPDIR}/failed-checks.json" | while IFS= read -r check; do
+      NAME="$(echo "$check" | jq -r '.name')"
+      CONCLUSION="$(echo "$check" | jq -r '.conclusion')"
+      CHECK_ID="$(echo "$check" | jq -r '.id')"
+      HTML_URL_CHECK="$(echo "$check" | jq -r '.html_url')"
+      STARTED_AT="$(echo "$check" | jq -r '.started_at')"
+      COMPLETED_AT="$(echo "$check" | jq -r '.completed_at // "N/A"')"
+
+      echo "### ${NAME}"
+      echo
+      echo "- **Status:** ${CONCLUSION}"
+      echo "- **URL:** ${HTML_URL_CHECK}"
+      echo "- **Started:** ${STARTED_AT}"
+      echo "- **Completed:** ${COMPLETED_AT}"
+      echo
+
+      # Try to fetch annotations (errors/warnings from the check)
+      ANNOTATIONS="$(gh api "repos/${OWNER}/${REPO}/check-runs/${CHECK_ID}/annotations" -q '.' 2>/dev/null || echo '[]')"
+      ANNOTATION_COUNT="$(echo "$ANNOTATIONS" | jq 'length')"
+
+      if [[ "${ANNOTATION_COUNT}" -gt 0 ]]; then
+        echo "#### Annotations"
+        echo
+        echo '```'
+        echo "$ANNOTATIONS" | jq -r '.[] |
+          "[\(.annotation_level | ascii_upcase)] \(.path):\(.start_line // "?")" +
+          (if .end_line and .end_line != .start_line then "-\(.end_line)" else "" end) +
+          "\n\(.message)\n" +
+          (if .raw_details then "\nDetails:\n\(.raw_details)\n" else "" end)'
+        echo '```'
+        echo
+      fi
+
+      # Try to fetch logs from the details_url
+      # Extract run ID and job ID from the details_url (format: /actions/runs/RUN_ID/job/JOB_ID)
+      DETAILS_URL="$(echo "$check" | jq -r '.details_url // empty')"
+
+      if [[ -n "${DETAILS_URL}" && "${DETAILS_URL}" =~ /runs/([0-9]+)/job/([0-9]+) ]]; then
+        RUN_ID="${BASH_REMATCH[1]}"
+        JOB_ID="${BASH_REMATCH[2]}"
+
+        debug "Fetching logs for run ${RUN_ID}, job ${JOB_ID}"
+
+        echo "#### Logs"
+        echo
+        echo '```'
+
+        # Fetch the raw logs for this specific job
+        if gh api -H "Accept: application/vnd.github.v3+json" \
+          "repos/${OWNER}/${REPO}/actions/jobs/${JOB_ID}/logs" 2>/dev/null > "${TMPDIR}/job-${JOB_ID}.log"; then
+
+          # Try to extract test failures
+          if grep -q "rspec\|RSpec\|Failure:" "${TMPDIR}/job-${JOB_ID}.log" 2>/dev/null; then
+            # RSpec failures - extract the failure section
+            grep -A 50 "Failures:\|Failed examples:" "${TMPDIR}/job-${JOB_ID}.log" 2>/dev/null || cat "${TMPDIR}/job-${JOB_ID}.log"
+          elif grep -q "FAIL\|Test Suites:.*failed" "${TMPDIR}/job-${JOB_ID}.log" 2>/dev/null; then
+            # Jest/other test failures - show relevant sections
+            grep -B 5 -A 20 "FAIL\|● " "${TMPDIR}/job-${JOB_ID}.log" 2>/dev/null | tail -n 500
+          else
+            # Generic failure - show last part of log
+            tail -n 200 "${TMPDIR}/job-${JOB_ID}.log"
+          fi
+        else
+          echo "Could not fetch logs for job ${JOB_ID}"
+        fi
+
+        echo '```'
+        echo
+      else
+        debug "No details_url found or could not parse run/job IDs"
+      fi
+
+      echo "---"
+      echo
+    done
+  else
+    echo "## Failed Check Runs"
+    echo
+    echo "_No failed check runs._"
+    echo
+  fi
+
+  ######################################
+  # Failed Status Checks (Legacy CI)
+  ######################################
+  if [[ "${FAILED_STATUS_COUNT}" -gt 0 ]]; then
+    echo "## Failed Status Checks"
+    echo
+
+    jq -r '.[] | "### " + .context + "\n\n- **State:** " + .state + "\n- **Description:** " + (.description // "N/A") + "\n- **URL:** " + (.target_url // "N/A") + "\n\n---\n"' \
+      "${TMPDIR}/failed-status.json"
+  else
+    echo "## Failed Status Checks"
+    echo
+    echo "_No failed status checks._"
+    echo
+  fi
+
+  ######################################
+  # Last commit diff for context
+  ######################################
+  echo "## Last Commit Changes"
+  echo
+  echo "<details>"
+  echo "<summary>Click to expand last commit diff</summary>"
+  echo
+  echo '```diff'
+  git show HEAD --no-color 2>/dev/null || echo "Could not fetch last commit diff"
+  echo '```'
+  echo
+  echo "</details>"
+  echo
+
+} > "${OUTFILE}"
+
+echo "✅ Wrote ${OUTFILE}"
+echo
+echo "Total failures: ${FAILED_COUNT} check runs, ${FAILED_STATUS_COUNT} status checks"
+echo
+echo "To fix issues with Claude:"
+echo "  claude \"Fix the failures in $(basename "${OUTFILE}")\""

@@ -1,0 +1,18 @@
+# Exclude session data, logs, history
+projects/
+history.jsonl
+todos/
+debug/
+shells/
+sessions/
+agents-archive/
+.claude-plugin/
+
+# Keep configuration only
+!agents/
+!skills/
+!commands/
+!settings.json
+!*.sh
+!*.md
+!.gitignore
